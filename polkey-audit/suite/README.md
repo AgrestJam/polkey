@@ -5,15 +5,25 @@ Self-contained Windows security testing harness for auditing the Polkey browser 
 
 ## Contents
 
-- `start_audit.ps1` - launches local HTTP server, Chrome with a dedicated profile + remote debugging, and the CDP virtual authenticator controller.
+- `start_audit.ps1` - launches local HTTP server, Chrome (prefers Chrome for Testing) with a dedicated profile, `--load-extension=<repo>\plugin`, remote debugging, and the CDP virtual authenticator controller.
+- `run_audit.py` - non-interactive driver: discovers the extension, toggles `passkeyProvider`, runs baseline/provider WebAuthn + autofill + forgery tests, writes `audit_results.json`.
 - `index.html` / `hook.js` - main-world audit harness. `hook.js` is injected via CDP `Page.addScriptToEvaluateOnNewDocument` before page scripts.
 - `cdp_virtual_esp32.py` - CDP WebAuthn virtual authenticator (CTAP2/USB, resident keys, UV, largeBlob concept) + side-by-side credential comparison.
 - `esp32_com_mock.py` - COM-port mock for Polkey ESP32-S3 ECDH P-256 + AES-256-GCM handshake and mock `CTAP` / `GET_PASS` commands (for use with com0com).
 
 ## Prerequisites
 
-- Windows + Google Chrome
+- Windows + **Chrome for Testing** (Chrome Stable 137+ ignores `--load-extension`/`--disable-extensions-except`). Put it at `C:\polkey-audit\cft\chrome-win64\chrome.exe` or pass `-ChromePath`.
+- The upstream Polkey repo cloned; pass `-ExtensionPath <repo>\plugin` (auto-detected from `%TEMP%\polkey-audit-work\plugin` if present).
 - Python 3.10+ on PATH
+
+Download Chrome for Testing (Stable 158 example):
+
+```powershell
+$zip = "$env:TEMP\chrome-win64.zip"
+curl.exe -L --fail -o $zip "https://storage.googleapis.com/chrome-for-testing-public/158.0.8127.107/win64/chrome-win64.zip"
+Expand-Archive -LiteralPath $zip -DestinationPath "C:\polkey-audit\cft" -Force
+```
 - Python deps:
 
 ```powershell
@@ -24,13 +34,20 @@ python -m pip install -r requirements.txt
 
 ```powershell
 cd <this folder>
-powershell -ExecutionPolicy Bypass -File .\start_audit.ps1
+powershell -ExecutionPolicy Bypass -File .\start_audit.ps1 -ExtensionPath "<repo>\plugin"
 ```
 
 Defaults:
 - HTTP: `http://localhost:8000`
 - Chrome profile: `C:\polkey-audit\profile`
 - CDP: `http://127.0.0.1:9222`
+
+Non-interactive audit (after Chrome + extension are running, or use `start_audit.ps1` which launches them):
+
+```powershell
+python .\run_audit.py --cdp http://127.0.0.1:9222 --origin http://localhost:8000
+# -> writes audit_results.json (baseline, autofill, provider, forgery PoC)
+```
 
 Manual controller run:
 

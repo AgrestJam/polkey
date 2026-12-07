@@ -3,7 +3,8 @@ param(
   [int]$HttpPort = 8000,
   [int]$DebugPort = 9222,
   [string]$ProfileDir = "C:\polkey-audit\profile",
-  [string]$ChromePath = ""
+  [string]$ChromePath = "",
+  [string]$ExtensionPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,7 +12,11 @@ $ErrorActionPreference = "Stop"
 function Resolve-Chrome {
   param([string]$Explicit)
   if ($Explicit -and (Test-Path -LiteralPath $Explicit)) { return $Explicit }
+  # Chrome for Testing is required to load unpacked extensions via command line
+  # (Chrome Stable 137+ ignores --load-extension / --disable-extensions-except).
   $candidates = @(
+    "C:\polkey-audit\cft\chrome-win64\chrome.exe",
+    "$env:ProgramFiles\Google\Chrome for Testing\chrome.exe",
     "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
     "$env:ProgramFiles(x86)\Google\Chrome\Application\chrome.exe",
     "$env:LocalAppData\Google\Chrome\Application\chrome.exe"
@@ -35,6 +40,23 @@ function Resolve-Python {
 
 $chrome = Resolve-Chrome -Explicit $ChromePath
 $python = Resolve-Python
+
+if (-not $ExtensionPath) {
+  $candidates = @(
+    (Join-Path $env:TEMP "polkey-audit-work\plugin"),
+    (Join-Path $SuiteDir "..\..\..\plugin")
+  )
+  foreach ($c in $candidates) {
+    if (Test-Path -LiteralPath $c) { $ExtensionPath = (Resolve-Path -LiteralPath $c).Path; break }
+  }
+}
+if (-not $ExtensionPath -or -not (Test-Path -LiteralPath $ExtensionPath)) {
+  throw "Polkey extension directory not found. Clone the repo and pass -ExtensionPath <repo>\plugin."
+}
+if ($chrome -notmatch "chrome-for-testing|cft") {
+  Write-Warning "Using '$chrome'. Chrome Stable 137+ ignores --load-extension; use Chrome for Testing (C:\polkey-audit\cft\chrome-win64\chrome.exe) for the extension to load."
+}
+
 $index = Join-Path $SuiteDir "index.html"
 $hook = Join-Path $SuiteDir "hook.js"
 $cdp = Join-Path $SuiteDir "cdp_virtual_esp32.py"
@@ -56,10 +78,15 @@ Start-Sleep -Milliseconds 800
 $chromeArgs = @(
   "--user-data-dir=`"$ProfileDir`"",
   "--remote-debugging-port=$DebugPort",
+  "--load-extension=`"$ExtensionPath`"",
+  "--disable-extensions-except=`"$ExtensionPath`"",
   "--no-first-run",
   "--no-default-browser-check",
+  "--disable-component-update",
+  "--disable-background-networking",
   "http://localhost:$HttpPort/index.html"
 )
+Write-Host "[*] Extension: $ExtensionPath"
 Write-Host "[*] Launching Chrome: $chrome"
 Write-Host "[*] Remote debugging: http://127.0.0.1:$DebugPort"
 $chromeProc = Start-Process -FilePath $chrome -ArgumentList ($chromeArgs -join ' ') -PassThru

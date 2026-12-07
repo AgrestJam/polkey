@@ -1,11 +1,14 @@
 (() => {
   'use strict';
-  const STATE = {
+  const PRIOR = window.__polkeyAudit;
+  const STATE = PRIOR ? PRIOR.state : {
     installedAt: new Date().toISOString(),
     events: [],
     nativeCredentials: null,
     wrapped: false,
+    installs: 0,
   };
+  STATE.installs = (STATE.installs || 0) + 1;
 
   function safe(v) {
     try { return JSON.parse(JSON.stringify(v)); } catch (_) { return String(v); }
@@ -20,7 +23,7 @@
       }
       if (ArrayBuffer.isView(value)) {
         const u8 = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        return { type: value.constructor && value.constructor.name || 'ArrayBufferView', byteLength: value.byteLength, b64: btoa(String.fromCharCode(...u8)) };
+        return { type: (value.constructor && value.constructor.name) || 'ArrayBufferView', byteLength: value.byteLength, b64: btoa(String.fromCharCode(...u8)) };
       }
       if (typeof value === 'string') return { type: 'string', value };
       if (Array.isArray(value)) return { type: 'array', value: value.map(bufInfo) };
@@ -45,7 +48,7 @@
     const normalizeCred = (c) => ({
       type: c && c.type,
       id: c && c.id ? bufInfo(c.id) : null,
-      transports: c && c.transports || null,
+      transports: (c && c.transports) || null,
     });
     return {
       rp: pk.rp ? safe(pk.rp) : null,
@@ -94,18 +97,11 @@
     const entry = { ts: new Date().toISOString(), kind, detail };
     STATE.events.push(entry);
     try { console.log('[POLKEY-AUDIT]', kind, detail); } catch (_) {}
-    try {
-      window.postMessage({ __polkeyAudit: true, kind, detail: safe(detail), ts: entry.ts }, '*');
-    } catch (_) {}
-    try {
-      window.dispatchEvent(new CustomEvent('polkey-audit', { detail: entry }));
-    } catch (_) {}
+    try { window.postMessage({ __polkeyAudit: true, kind, detail: safe(detail), ts: entry.ts }, '*'); } catch (_) {}
+    try { window.dispatchEvent(new CustomEvent('polkey-audit', { detail: entry })); } catch (_) {}
     try {
       const pre = document.getElementById('audit-log');
-      if (pre) {
-        pre.textContent += JSON.stringify(entry, null, 2) + '\n\n';
-        pre.scrollTop = pre.scrollHeight;
-      }
+      if (pre) { pre.textContent += JSON.stringify(entry, null, 2) + '\n\n'; pre.scrollTop = pre.scrollHeight; }
     } catch (_) {}
   }
 
@@ -114,8 +110,37 @@
     catch (_) { return false; }
   }
 
+  function classify(fn) {
+    let f = fn;
+    let auditDepth = 0;
+    let nonAuditWrapper = false;
+    const seen = new Set();
+    while (typeof f === 'function' && !seen.has(f)) {
+      seen.add(f);
+      if (f.__polkeyAuditWrapper) {
+        auditDepth++;
+        f = f.__polkeyAuditOriginal;
+        continue;
+      }
+      if (isNativeFunction(f)) return { baseNative: true, auditDepth, nonAuditWrapper, extensionWrapped: nonAuditWrapper };
+      nonAuditWrapper = true;
+      break;
+    }
+    return { baseNative: false, auditDepth, nonAuditWrapper: true, extensionWrapped: true };
+  }
+
   function captureStack() {
     try { throw new Error('stack'); } catch (e) { return String(e.stack || '').split('\n').slice(0, 6).join('\n'); }
+  }
+
+  function tagWrapper(wrapper, kind, original) {
+    try {
+      Object.defineProperty(wrapper, '__polkeyAuditWrapper', { value: true, configurable: true });
+      Object.defineProperty(wrapper, '__polkeyAuditOriginal', { value: original, configurable: true });
+      Object.defineProperty(wrapper, '__polkeyAuditKind', { value: kind, configurable: true });
+      Object.defineProperty(wrapper, 'name', { value: kind, configurable: true });
+    } catch (_) {}
+    return wrapper;
   }
 
   function wrapCredentials() {
@@ -124,29 +149,36 @@
       emit('webauthn.status', { present: false, reason: 'navigator.credentials missing' });
       return;
     }
+    const preCreate = creds.create;
+    const preGet = creds.get;
+    const createProvenance = classify(preCreate);
+    const getProvenance = classify(preGet);
     STATE.nativeCredentials = {
-      create: creds.create,
-      get: creds.get,
-      createIsNative: isNativeFunction(creds.create),
-      getIsNative: isNativeFunction(creds.get),
+      create: preCreate,
+      get: preGet,
+      createProvenance,
+      getProvenance,
       credentialsToString: (() => { try { return creds.toString(); } catch (e) { return String(e); } })(),
     };
     emit('webauthn.status', {
       present: true,
-      createIsNative: STATE.nativeCredentials.createIsNative,
-      getIsNative: STATE.nativeCredentials.getIsNative,
-      credentialsObject: STATE.nativeCredentials.credentialsToString,
-      note: 'Non-native or modified toString may indicate extension/polyfill wrapping.',
+      polkeyPasskeysFlag: !!window.__polkeyPasskeys,
+      createProvenance,
+      getProvenance,
+      extensionWrapped: !!(createProvenance.extensionWrapped || getProvenance.extensionWrapped || window.__polkeyPasskeys),
+      createToString: (() => { try { return Function.prototype.toString.call(preCreate).slice(0, 80); } catch (e) { return String(e); } })(),
+      note: 'extensionWrapped=true means a non-native (non-audit) wrapper is in the credentials.create/get chain.',
     });
 
-    const origCreate = creds.create.bind(creds);
-    const origGet = creds.get.bind(creds);
+    const origCreate = preCreate.bind(creds);
+    const origGet = preGet.bind(creds);
 
-    creds.create = async function wrappedCreate(options) {
+    const wrappedCreate = tagWrapper(async function wrappedCreate(options) {
       emit('webauthn.create.request', {
         options: summarizePublicKeyOptions(options),
         wrappedByAuditHook: true,
-        underlyingCreateIsNative: isNativeFunction(STATE.nativeCredentials.create),
+        underlyingCreateNative: createProvenance.baseNative && createProvenance.auditDepth <= STATE.installs,
+        provenance: createProvenance,
         stack: captureStack(),
       });
       try {
@@ -154,19 +186,20 @@
         emit('webauthn.create.response', { credential: summarizeCredential(cred) });
         return cred;
       } catch (err) {
-        emit('webauthn.create.error', { name: err && err.name, message: err && err.message, stack: String(err && err.stack || '') });
+        emit('webauthn.create.error', { name: err && err.name, message: err && err.message, stack: String((err && err.stack) || '') });
         throw err;
       }
-    };
+    }, 'create', preCreate);
 
-    creds.get = async function wrappedGet(options) {
+    const wrappedGet = tagWrapper(async function wrappedGet(options) {
       const isConditional = !!(options && options.mediation === 'conditional');
       emit('webauthn.get.request', {
-        mediation: options && options.mediation || null,
+        mediation: (options && options.mediation) || null,
         conditionalUI: isConditional,
         options: summarizePublicKeyOptions(options),
         wrappedByAuditHook: true,
-        underlyingGetIsNative: isNativeFunction(STATE.nativeCredentials.get),
+        underlyingGetNative: getProvenance.baseNative && getProvenance.auditDepth <= STATE.installs,
+        provenance: getProvenance,
         stack: captureStack(),
       });
       try {
@@ -174,15 +207,13 @@
         emit('webauthn.get.response', { credential: summarizeCredential(cred), conditionalUI: isConditional });
         return cred;
       } catch (err) {
-        emit('webauthn.get.error', { name: err && err.name, message: err && err.message, stack: String(err && err.stack || ''), conditionalUI: isConditional });
+        emit('webauthn.get.error', { name: err && err.name, message: err && err.message, stack: String((err && err.stack) || ''), conditionalUI: isConditional });
         throw err;
       }
-    };
+    }, 'get', preGet);
 
-    try {
-      Object.defineProperty(creds.create, 'name', { value: 'create', configurable: true });
-      Object.defineProperty(creds.get, 'name', { value: 'get', configurable: true });
-    } catch (_) {}
+    creds.create = wrappedCreate;
+    creds.get = wrappedGet;
     STATE.wrapped = true;
   }
 
@@ -201,8 +232,11 @@
       isConnected: !!el.isConnected,
       visible,
       offscreen,
+      opacity: style ? style.opacity : null,
       rect: rect ? { x: rect.x, y: rect.y, w: rect.width, h: rect.height } : null,
       form: el.form ? { id: el.form.id || null, action: el.form.action || null } : null,
+      hasValue: !!el.value,
+      valueLength: (el.value || '').length,
     };
   }
 
@@ -229,12 +263,7 @@
       return origSet.call(this, v);
     }
     wrappedSet.__polkeyAuditWrapped = true;
-    Object.defineProperty(proto, 'value', {
-      get: function () { return origGet.call(this); },
-      set: wrappedSet,
-      configurable: true,
-      enumerable: desc.enumerable,
-    });
+    Object.defineProperty(proto, 'value', { get: function () { return origGet.call(this); }, set: wrappedSet, configurable: true, enumerable: desc.enumerable });
     emit('dom.value_setter.wrapped', { ok: true });
   }
 
@@ -242,61 +271,56 @@
     const origDispatch = EventTarget.prototype.dispatchEvent;
     EventTarget.prototype.dispatchEvent = function (event) {
       try {
-        if (this instanceof HTMLInputElement && (event.type === 'input' || event.type === 'change' || event.type === 'keydown' || event.type === 'keyup')) {
-          emit('dom.event.dispatched', {
-            eventType: event.type,
-            isTrusted: !!event.isTrusted,
-            input: describeInput(this),
-          });
+        if (this instanceof HTMLInputElement && (event.type === 'input' || event.type === 'change' || event.type === 'keydown' || event.type === 'keyup' || event.type === 'blur')) {
+          emit('dom.event.dispatched', { eventType: event.type, isTrusted: !!event.isTrusted, input: describeInput(this) });
         }
       } catch (_) {}
       return origDispatch.call(this, event);
     };
-
     const handler = (event) => {
       try {
         const t = event.target;
-        if (t instanceof HTMLInputElement) {
-          emit('dom.event.observed', {
-            eventType: event.type,
-            isTrusted: !!event.isTrusted,
-            input: describeInput(t),
-          });
-        }
+        if (t instanceof HTMLInputElement) emit('dom.event.observed', { eventType: event.type, isTrusted: !!event.isTrusted, input: describeInput(t) });
       } catch (_) {}
     };
-    ['input', 'change', 'keydown', 'keyup', 'focusin'].forEach((t) => document.addEventListener(t, handler, true));
-    emit('dom.events.wrapped', { types: ['input', 'change', 'keydown', 'keyup', 'focusin'] });
+    ['input', 'change', 'keydown', 'keyup', 'focusin', 'blur'].forEach((t) => document.addEventListener(t, handler, true));
+    emit('dom.events.wrapped', { types: ['input', 'change', 'keydown', 'keyup', 'focusin', 'blur'] });
+  }
+
+  function installExtensionProbes() {
+    window.addEventListener('message', (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.polkey === 'request') emit('extension.passkey_request', { id: d.id, kind: d.kind, options: d.options, via: 'window.postMessage' });
+      else if (d.polkey === 'reply') emit('extension.passkey_reply', { id: d.id, reply: d.reply });
+    });
+    emit('extension.probe', { polkeyPasskeysFlag: !!window.__polkeyPasskeys });
   }
 
   function reportAutofillState() {
     const inputs = Array.from(document.querySelectorAll('input'));
-    emit('dom.inputs.snapshot', {
-      count: inputs.length,
-      inputs: inputs.map((el) => ({
-        ...describeInput(el),
-        hasValue: !!el.value,
-        valueLength: (el.value || '').length,
-      })),
-    });
+    emit('dom.inputs.snapshot', { count: inputs.length, inputs: inputs.map(describeInput) });
   }
 
   function install() {
-    emit('hook.installed', { url: location.href, userAgent: navigator.userAgent });
+    emit('hook.installed', {
+      url: location.href,
+      userAgent: navigator.userAgent,
+      installNumber: STATE.installs,
+      priorPresent: !!PRIOR,
+    });
     wrapCredentials();
-    wrapValueSetter();
-    wrapEvents();
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', reportAutofillState, { once: true });
+    if (!PRIOR) {
+      wrapValueSetter();
+      wrapEvents();
+      installExtensionProbes();
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', reportAutofillState, { once: true });
+      else reportAutofillState();
     } else {
-      reportAutofillState();
+      emit('hook.reinstalled', { installNumber: STATE.installs });
     }
-    window.__polkeyAudit = {
-      state: STATE,
-      reportAutofillState,
-      summarizePublicKeyOptions,
-      summarizeCredential,
-    };
+    window.__polkeyAudit = { state: STATE, reportAutofillState, summarizePublicKeyOptions, summarizeCredential, classify };
   }
 
   install();
